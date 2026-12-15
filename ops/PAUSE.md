@@ -40,13 +40,97 @@ pending vault txs survive other vault executions and only go stale on a
 3. **Re-create all 3 after any Squads config change** (mandatory step of any
    member/threshold runbook).
 
-## Hydration — `clear_ntt_minter`, not the EVM pause
+## Hydration — NttPauser, any single TC seat
 
-Owner/pauser on Hydration legs is the aave-gov account — an EVM `pause()` is a
-governance dispatch, slow. The faster lever (`ops/DEPLOYMENT.md` Step 5):
-`currencies.clear_ntt_minter(N)` gates mint **and** burn — the whole Hydration
-side of asset `N` goes inert both directions, deliveries stay replayable.
-Confirm the exact origin + latency and record per-asset ids here.
+Every Hydration manager's `pauser` is **NttPauser**
+`0xa49C12F22383bA1B5b17C3e55e65e71aa485aD40` (UUPS proxy, source
+`contracts/src/ntt/NttPauser.sol` in galacticcouncil/whm). Managers and
+NttPauser are owned by the keyless EmergencyAdmin
+`0xAA7e0000000000000000000000000000000AA7E1`, which acts only through a TC
+majority motion (`dispatcher.dispatch_as_emergency_admin`). Transceiver
+pausers stay `0xAA7E1`: transceiver functions have no pause gate, so pausing
+the manager is the whole stop.
+
+**Fire — one tx, any member.** `pause(address[] managers)` with every
+`.chains.Hydration.manager` from `ops/tokens/*/deployment.json`:
+
+```sh
+RPC=https://hydration-rpc.n.dwellir.com
+P=0xa49C12F22383bA1B5b17C3e55e65e71aa485aD40
+M=$(for f in ops/tokens/*/deployment.json; do jq -r .chains.Hydration.manager "$f"; done | paste -sd, -)
+cast send $P 'pause(address[])' "[$M]" --rpc-url $RPC <seat signer, e.g. --ledger>
+for m in ${M//,/ }; do echo "$m $(cast call $m 'isPaused()(bool)' --rpc-url $RPC)"; done
+```
+
+- Best effort: an already-paused manager emits `AlreadyPaused`, one that
+  rejects the call emits `PauseFailed`, the rest still pause. The summary is
+  `Paused(caller, paused, skipped, failed)`; confirm with `isPaused()`.
+- A seat's EVM address: bytes `4..24` of an `ETH\0`-prefixed account,
+  otherwise the first 20 bytes of the AccountId32.
+- A **substrate seat** fires through `evm.call(source=<its EVM address>,
+  target=NttPauser, input=pause(…))`. Gas is WETH, charged to the account the
+  address is bound to; an unbound address maps to an `ETH\0…` account the
+  seat never funded, and the call fails. So either run
+  `EVMAccounts.bind_evm_address` once in advance, or wrap the call in
+  `dispatcher.dispatch_with_fee_payer(evm.call(…))` so the signer pays.
+  Prove the path before an incident.
+
+**What it blocks:** `transfer`, `transferWithPayload`, `attestationReceived`
+/ `executeMsg` and the queued complete/cancel calls. An inbound delivery
+reverts as a whole, so the VAA is not consumed and is redeemable after
+unpause. This covers burning legs and the locking legs Hydration hubs
+(`hdx`, `hollar`).
+
+**Grief-limited:** NttPauser can only call `pause()`. It has no passthrough
+for `unpause`, `transferPauserCapability` or any other call, so a
+compromised seat can stop the bridge but never resume it or move a role.
+
+**Unpause — TC majority motion:**
+
+```
+technicalCommittee.propose(threshold,
+  dispatcher.dispatch_as_emergency_admin(utility.batch_all([
+    dispatcher.dispatch_evm_call(evm.call(source=0xAA7E1, target=manager_i,
+      input=unpause(), value=0, gasLimit=100000, maxFee, None, None, [], [])),
+    … one per paused manager …
+  ])), lengthBound)
+```
+
+- List **only paused managers**: `unpause()` reverts on a live one, and
+  `batch_all` then aborts every leg.
+- After an illegitimate pause, add `NttPauser.setMember(seat, false)` to the
+  same motion, or the seat pauses again right after.
+- Wrap each `evm.call` in `dispatcher.dispatch_evm_call`: a bare `evm.call`
+  returns `Ok` when the EVM reverts, and `batch_all` would carry on.
+- `dispatch_as_emergency_admin` returns `Ok` even when the inner batch
+  fails. Confirm from the `EmergencyAdminCallDispatched` result and from
+  `isPaused()` / `pauser()` afterwards.
+- Gas: a manager `pause`/`unpause`/`transferPauserCapability` uses ~37k
+  on-chain, so 100000 per call is enough. Don't size motions from
+  `eth_estimateGas` / `eth_call`: over the Hydration RPC they add PoV gas the
+  `evm.call` extrinsic doesn't charge and report ~106k. Validate a motion on
+  a chopsticks fork instead.
+- EmergencyAdmin pays the gas in WETH (asset 20), one call at a time:
+  it needs at least `gasLimit × maxFee` on hand.
+
+**Before any TC vote:** decode the call data and check that
+`blake2_256(proposal)` equals the proposal hash on-chain
+(`TechnicalCommittee.ProposalOf`). The vote approves that hash, not the
+description attached to it.
+
+**Members.** `isMember` holds the TC seats' EVM addresses. Only the owner
+changes it, one seat per `setMember(account, bool)` leg of a motion. The
+contract cannot list members; `MemberSet` events are the record.
+
+- Every TC membership change needs a matching `setMember` motion.
+- Drift check: map each `TechnicalCommittee.Members` seat to its EVM
+  address and check `isMember`; rebuild the set from `MemberSet` events to
+  find seats that left the TC.
+
+**Per-asset fallback:** `currencies.clear_ntt_minter(N)` gates mint and burn
+of asset `N` without touching any NTT contract (`NttEmergencyOrigin`: Root,
+TC majority or GeneralAdmin). It is a motion per asset and doesn't stop the
+`hdx`/`hollar` locking legs, so it is not the fast path.
 
 ## Sui — pre-signed multisig blob (stopgap, discipline required)
 
@@ -82,7 +166,9 @@ P1 — page every member + group message (pause candidates):
   expected emitter (Wormholescan API) + a hub lock event.
 - **Admin events with no TC decision**: EVM `OwnershipTransferred`,
   `PauserTransferred`, `Upgraded`, `PeerUpdated`, `TransceiverAdded/Removed`,
-  `ThresholdChanged`, limit updates; Solana program upgrades / config owner
+  `ThresholdChanged`, limit updates; NttPauser `MemberSet` / `Upgraded`;
+  any Hydration manager whose `pauser()` is not NttPauser; Solana program
+  upgrades / config owner
   change / `SetPaused` / **IDL writes** (IDL authority = hot payer keys);
   Sui txs touching `UpgradeCap` or `AdminCap`.
 - **Pause flag flip either direction** — an unpause nobody ordered is the
@@ -102,18 +188,23 @@ P2 — group channel:
   transfers sized just under the large-transfer threshold.
 - Watchdog self-health: per-chain heartbeat + head-lag; silence itself pages
   (dead-man switch).
+- NttPauser members drifting from the live TC (drift check under Hydration
+  above).
 
 Plumbing: TS poller per chain (RPCs from `overrides.json`, Dwellir for
 Hydration) → Telegram/Discord bot; or Tenderly/Defender (EVM), Helius
 webhooks (Solana programs + Squads), Sui object-change subscription.
 **P1 alerts embed the action link** (Pauser-Safe tx / Squads proposal /
-stored Sui blob location) — reaction is one click from the phone.
+stored Sui blob location / NttPauser `pause(all managers)`) — reaction is one
+click from the phone.
 
 ## Drill
 
 Quarterly, one low-traffic token, end to end: fire the fast path, verify
 transfers revert on-chain, unpause via full owner threshold. The fast path is
-only real once it has been fired. Log date + tx hashes below.
+only real once it has been fired. Log date + tx hashes below. Hydration: a
+seat calls NttPauser `pause([<one manager>])`, then an unpause motion for that
+manager.
 
 | Date | Leg | Pause tx | Unpause tx | Notes |
 | ---- | --- | -------- | ---------- | ----- |

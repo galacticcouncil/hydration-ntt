@@ -40,6 +40,11 @@ cast send $M 'transferPauserCapability(address)' <PAUSER_MULTISIG> --private-key
 cast send $X 'transferPauserCapability(address)' <PAUSER_MULTISIG> --private-key $ETH_PRIVATE_KEY --rpc-url $RPC
 ```
 
+Hydration differs: the manager pauser is NttPauser
+`0xa49C12F22383bA1B5b17C3e55e65e71aa485aD40` and the transceiver pauser and
+owner are the EmergencyAdmin `0xAA7E1` (`ops/PAUSE.md`);
+`scripts/hydration/_handover.sh <token>` sets all three.
+
 Then owner — one manager tx that propagates to every registered transceiver
 (`ManagerBase.transferOwnership`); run from the repo root so
 `overrides.json` pins the RPCs:
@@ -98,7 +103,9 @@ git add ops/tokens/<t>/deployment.json && git commit
 ```
 
 `ntt status -p …` shows the same drift without writing. Verify while you're
-at it: owner + pauser on manager and transceiver = the multisigs (EVM);
+at it: owner + pauser on manager and transceiver = the multisigs (EVM;
+on Hydration owner + transceiver pauser = `0xAA7E1`, manager pauser =
+NttPauser);
 `solana program show <program>` authority = vault and config owner = vault
 (Solana).
 
